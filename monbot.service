@@ -1,0 +1,15 @@
+[Unit]
+Description=WizardScan X-milestone monitor bot (monbot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/monbot
+ExecStart=/opt/monbot/venv/bin/python monbot.py
+Restart=on-failure
+RestartSec=10
+Environment=MONBOT_ENV=/opt/monbot/.env
+
+[Install]
+WantedBy=multi-user.target
