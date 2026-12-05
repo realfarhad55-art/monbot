@@ -201,6 +201,30 @@ def priority_channels_lower():
     return set(_prio_cache["data"])
 
 
+_champ_cache = {"mtime": 0.0, "path": "", "data": set()}
+
+
+def champion_channels_lower():
+    """Top-10 champion KOL channels (main bot's champion_ranks.json).
+    VIP_DEC04: their calls stay warm-sampled so champion X alerts fire fast
+    even for older calls. Cached by file mtime; never writes."""
+    for path in (os.path.join(MONBOT_MAIN_DATA_DIR, "champion_ranks.json"),
+                 os.path.join(MONBOT_DATA_DIR, "champion_ranks.json")):
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        if mtime != _champ_cache["mtime"] or _champ_cache.get("path") != path:
+            data = _read_json_file(path, {}) or {}
+            if isinstance(data, list):
+                data = {c: 1 for c in data}
+            _champ_cache["data"] = {str(c).lower() for c in data}
+            _champ_cache["mtime"] = mtime
+            _champ_cache["path"] = path
+        return set(_champ_cache["data"])
+    return set(_champ_cache["data"])
+
+
 # === EXTRACTED LIVE CODE (verbatim, Nov 23 base copies) =====================
 # Functions and constants below are copied byte-for-byte from
 # core-fadf8802.py and x_alert-3aa26821.py by AST extraction (see the build
@@ -227,10 +251,16 @@ MAX_MILESTONE = 1_000
 
 
 SUPPORTED_CHAINS = {"ethereum": "ETH", "bsc": "BNB", "base": "BASE", "solana": "SOL",
+                    "hyperliquid": "HYPERLIQUID",
+                    "monad": "MONAD",
+                    "elysium": "ELYSIUM",
                     "robinhood": "RH", "ton": "TON", "arc": "ARC"}   # Robinhood L2 (EVM, OP-Stack); ARC = Circle's new L1 (EVM, launched 2026-09-16)
 
 
 CHAIN_TO_DEXPATH = {"SOL": "solana", "ETH": "ethereum", "BNB": "bsc", "BASE": "base",
+                    "HYPERLIQUID": "hyperliquid",
+                    "MONAD": "monad",
+                    "ELYSIUM": "elysium",
                     "RH": "robinhood", "TON": "ton", "ARC": "arc"}
 
 
@@ -1672,6 +1702,79 @@ def _gt_get(url, timeout=12):
         logger.debug(f"gecko get failed {url}: {e}")
     return None
 
+# QUICKX_CANDLE_DEC02: 1-min candle-high safety net for intra-poll pumps.
+_QUICKX_GT_NET = {"solana": "solana", "ethereum": "eth", "bsc": "bsc",
+                  "base": "base", "robinhood": "robinhood"}
+_QUICKX_CANDLE_TTL_S = 60.0       # per-call: at most one candle check / 60s
+_QUICKX_CANDLE_MAX_AGE_S = 900.0  # only hot calls (HOT_WINDOW_SECONDS)
+_QUICKX_GLOBAL_PER_MIN = 20       # stay under GT free-tier ~30/min
+_QUICKX_CANDLES = 10              # last 10 one-minute candles
+_candle_last_check: dict = {}
+_candle_call_times: list = []
+
+
+def _quickx_candle_high_sync(net, pool_addr):
+    """Max 1-min candle high price (USD) over the last N minutes, else 0."""
+    try:
+        url = (f"https://api.geckoterminal.com/api/v2/networks/{net}/pools/"
+               f"{pool_addr}/ohlcv/minute?aggregate=1&limit={_QUICKX_CANDLES}")
+        d = _gt_get(url, timeout=10)
+        ohlcv = (((d or {}).get("data") or {}).get("attributes") or {}).get("ohlcv_list") or []
+        hi = 0.0
+        for c in ohlcv:
+            try:
+                h = float(c[2])
+                if h > hi:
+                    hi = h
+            except Exception:
+                continue
+        return hi
+    except Exception:
+        return 0.0
+
+
+def _quickx_candle_ratio(call, dex, ratio, cur_price):
+    """Candle-implied peak ratio for a hot call, or 0.0 when not eligible."""
+    try:
+        if ratio <= 0 or cur_price <= 0:
+            return 0.0
+        chain = str((dex or {}).get("chain") or call.get("chain") or "").lower()
+        net = _QUICKX_GT_NET.get(chain)
+        if not net:
+            return 0.0
+        pool = str((dex or {}).get("pair_addr") or "").strip()
+        if not pool:
+            return 0.0
+        if _age_seconds(call) > _QUICKX_CANDLE_MAX_AGE_S:
+            return 0.0
+        now = time.time()
+        ck = str(call.get("ca", "") or "")
+        if not ck:
+            return 0.0
+        if now - _candle_last_check.get(ck, 0) < _QUICKX_CANDLE_TTL_S:
+            return 0.0
+        while _candle_call_times and _candle_call_times[0] < now - 60:
+            _candle_call_times.pop(0)
+        if len(_candle_call_times) >= _QUICKX_GLOBAL_PER_MIN:
+            return 0.0
+        _candle_last_check[ck] = now
+        _candle_call_times.append(now)
+        hi = _quickx_candle_high_sync(net, pool)
+        if hi <= 0 or hi <= cur_price:
+            return 0.0
+        candle_ratio = ratio * (hi / cur_price)
+        # spike-cap: mirror the single-tick guard (25x last confirmed, min 50)
+        prev = float(call.get("_last_confirmed_ratio", call.get("last_ratio", 0)) or 0)
+        cap = max(prev * 25, 50)
+        if candle_ratio > cap:
+            logger.info(f"quickx candle capped {call.get('symbol', '?')} "
+                        f"@{call.get('channel', '?')} {candle_ratio:.1f}x -> {cap:.1f}x")
+            candle_ratio = cap
+        return candle_ratio
+    except Exception:
+        return 0.0
+
+
 
 DIP_MILESTONES_BASE = [2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 25, 30, 35, 40, 45, 50,
                        60, 70, 80, 90, 100, 150, 200, 250, 500, 1000, 1500]
@@ -2008,7 +2111,7 @@ _SEL_STATE = {"tick": {"bulk": 0, "prio": 0}, "ucur": {"bulk": 0, "prio": 0}, "l
 _FB_NEXT_AT: dict = {}          # ca -> next time single-CA fallback allowed
 
 
-HOT_WINDOW_SECONDS      = int(os.environ.get("HOT_WINDOW_SECONDS", "180") or 180)
+HOT_WINDOW_SECONDS      = int(os.environ.get("HOT_WINDOW_SECONDS", "600") or 600)  # PERM_DEC04: 180->600, hot calls stay dense-sampled for 10 min
 
 
 WARM_EVERY_N_TICKS      = max(1, int(os.environ.get("WARM_EVERY_N_TICKS", "2") or 2))
@@ -2038,6 +2141,11 @@ REG_DEAD_S       = float(os.environ.get("REG_DEAD_S", "900") or 900)     # liq &
 REG_ACTIVE_S     = float(os.environ.get("REG_ACTIVE_S", "8") or 8)
 
 
+REG_HOT_S        = float(os.environ.get("REG_HOT_S", "2") or 2)         # QUICKX_HOT_POLL_DEC02: age <= HOT_WINDOW (900s)
+
+REG_HOTTEST_S    = float(os.environ.get("REG_HOTTEST_S", "1") or 1)     # QUICKX_HOTTEST_DEC02: age <= 120s (fastest pumps)
+
+
 REG_DEAD_LIQ     = float(os.environ.get("REG_DEAD_LIQ", "300") or 300)
 
 
@@ -2055,6 +2163,16 @@ _NEXT_CHK: dict = {}            # call_key -> next due time (memory only)
 
 def _mon_interval(c, age):
     """Seconds until this (non-urgent) call should be checked again."""
+    # QUICKX_HOT_POLL_DEC02: a fresh call can pump-and-dump inside one
+    # 20s young-check, so hot calls (age <= HOT_WINDOW_SECONDS) are
+    # re-checked every ~2s while their dex data is already refreshed
+    # every 1s by the prio loop (cache TTL 2.5s).
+    # QUICKX_HOTTEST_DEC02: the fastest pumps happen in the first 2
+    # minutes, so age <= 120s is checked every 1s (the prio loop tick).
+    if age <= 120:
+        return REG_HOTTEST_S
+    if age <= HOT_WINDOW_SECONDS:
+        return REG_HOT_S
     try:
         lr = float(c.get("last_ratio", 0) or 0)
     except (TypeError, ValueError):
@@ -2316,6 +2434,9 @@ def _queue_entry(call_key, call, x_val, typ, peak_ratio, live_ratio, cur_mc,
         "entry_mc": entry_mc,
         "entry_fmt": call.get("entry_fmt", "N/A"),
         "live_ratio": round(float(live_ratio or 0), 4),
+        # GUARD_DEC04: pass monbot's verified peak through so xalertbot's
+        # GUARD can cross-check the fresh fetch against it.
+        "peak_ratio": round(float(peak_ratio or 0), 4),
         "detected_at": datetime.utcnow().isoformat(),
         "status": "queued",
         "record_only": bool(record_only),
@@ -2438,6 +2559,10 @@ def _load_own_files():
 # send_dip_alert (which posts), due dip milestones are QUEUED in
 # monbot_milestones.json for the main bot's monbot_import_job to post.
 async def _monbot_dip_tick(call_key, call, cur_mc):
+    # DIPBOT_DIPOFF_NOV26: dip detection moved to the separate dipbot.
+    # Monbot keeps X milestones only. Set DIPBOT_MODE=1 in /opt/monbot/.env.
+    if os.environ.get("DIPBOT_MODE") == "1":
+        return
     if not dip_enabled():
         return
     try:
@@ -2683,6 +2808,21 @@ async def monbot_check_one(call_key, call, ctx):
         peak_ratio = call_peak_ratio(call)
         _sync_call_to_peaks(call_key, call)
 
+        # QUICKX_CANDLE_DEC02: feed a higher candle-high peak into the same
+        # peak/queue path, so a level pumped-and-dumped inside one poll
+        # cycle is recorded (record_only when live dumped) instead of lost.
+        try:
+            _cx = await asyncio.to_thread(_quickx_candle_ratio, call, dex, ratio, cur_price)
+            if _cx and _cx > peak_ratio:
+                if _update_peak(call, _cx, cur_mc):
+                    peak_ratio = call_peak_ratio(call)
+                    _sync_call_to_peaks(call_key, call)
+                    logger.info(f"quickx candle peak {call.get('symbol', '?')} "
+                                f"@{call.get('channel', '?')} {_cx:.2f}x "
+                                f"(live {ratio:.2f}x)")
+        except Exception as _e_cx:
+            logger.debug(f"quickx candle skipped {call_key}: {_e_cx}")
+
         # Same-tick plausibility cap (inline version of
         # _remove_impossible_milestones - no writes here).
         if entry_mc > 0:
@@ -2692,11 +2832,17 @@ async def monbot_check_one(call_key, call, ctx):
 
         # Entry-confirmation gate: fire only if confirmed, or past the
         # fail-safe age (120s, 420s for RH). No confirm task runs here.
+        # PERM_DEC04: a 2x+ peak in the first 2 min must NOT vanish.
+        # Queue it as record_only (xalertbot records it silently and
+        # seals it; a live level still posts normally below). Only a
+        # sub-2x unconfirmed spike is held for confirmation.
         if not call.get("entry_confirmed", True):
             gate_age = _age_seconds(call)
             gate_limit = 420 if str(call.get("chain") or "").upper() == "RH" else 120
             if gate_age <= gate_limit:
-                return
+                if peak_ratio < 2:
+                    return
+                record_only = True
 
         # Dip check (queues dip entries, never posts).
         try:
@@ -2714,15 +2860,19 @@ async def monbot_check_one(call_key, call, ctx):
             return
         pending.sort()
 
-        # GUARD RULE: queue a level ONLY if the LIVE ratio this tick is at
-        # or above it. Peak above + live below = do not queue this tick.
-        # A token that dumped back below the level never fires a stale alert.
+        # MONBOT_PEAK_RECORD_DEC02: a level the PEAK crossed must not vanish
+        # from the record just because live dumped before this tick. Queue it
+        # as record_only (sealed for points/record, xalertbot never posts a
+        # record_only entry) instead of skipping it. A live level still
+        # queues normally and posts. The post-time live guard in xalertbot
+        # remains the only gate for actual alerts, so no stale alert fires.
         for ms in pending:
+            _rec_only = bool(record_only)
             if ratio < ms:
                 logger.info(
-                    f"monbot: GUARD hold {ms}X {call.get('symbol', '?')} "
-                    f"@{call.get('channel', '?')} peak={peak_ratio:.2f} live={ratio:.2f}")
-                continue
+                    f"monbot: PEAK-RECORD {ms}X {call.get('symbol', '?')} "
+                    f"@{call.get('channel', '?')} peak={peak_ratio:.2f} live={ratio:.2f} (record_only)")
+                _rec_only = True
             if ms == pending[-1] and cur_mc > 0 and cur_mc < 1_000_000_000_000:
                 expected_mc = entry_mc * ms if entry_mc > 0 else 0
                 if expected_mc > 0 and (cur_mc > expected_mc * 5 or cur_mc < expected_mc * 0.5):
@@ -2736,10 +2886,40 @@ async def monbot_check_one(call_key, call, ctx):
             else:
                 ms_mc_fmt = dex.get("mcap_fmt", "N/A")
             _queue_entry(call_key, call, ms, "x", peak_ratio, ratio, cur_mc,
-                         ms_mc_fmt, record_only=record_only)
+                         ms_mc_fmt, record_only=_rec_only)
     except Exception as e:
         logger.error(f"monitoring check failed {call_key}: {e}")
         return
+
+
+def _near_next_milestone(call_key, milestones):
+    """MONBOT_NEAR_MILESTONE_DEC01: True when an old call's last known
+    ratio is at/near its next un-fired X milestone, so it must be
+    checked often (warm) instead of waiting in the bulk queue.
+    The hot/warm buckets are age-only, so a 20h-old call sitting at
+    1.99X was 'regular' and waited ~48 min while KOLScreener posted
+    the same 2X at once. Uses the last confirmed ratio from _peaks;
+    returns True when already past an un-fired milestone, or within
+    10% below the next one above the last ratio."""
+    try:
+        st = _peaks.get(call_key)
+        if not st:
+            return False
+        lr = float(st.get("last_confirmed_ratio") or st.get("last_ratio") or 0)
+        if lr <= 0:
+            return False
+        sent = _sent.get(call_key, set())
+        for ms in milestones:
+            if ms > 1000:
+                continue
+            if ms in sent:
+                continue
+            if ms <= lr:
+                return True
+            return lr >= ms * 0.90
+        return False
+    except Exception:
+        return False
 
 
 # === MONBOT TICK (lane selection mirrors _monitoring_job_body) ===============
@@ -2777,6 +2957,10 @@ async def monbot_tick(prio_mode):
         now_ts = time.time()
         total_before = len(items)
 
+        # MONBOT_NEAR_MILESTONE_DEC01: milestones list for the
+        # near-milestone promotion below (computed once per tick).
+        _ms_list = sorted(get_milestones())
+        _champ_set = champion_channels_lower()  # VIP_DEC04
         hot, warm, regular = [], [], []
         glitch_skipped = 0
         for kv in items:
@@ -2793,6 +2977,13 @@ async def monbot_tick(prio_mode):
                 hot.append(kv)
             elif age <= urgent_window or pending_ok:
                 warm.append(kv)
+            elif _near_next_milestone(k, _ms_list):
+                warm.append(kv)
+            elif (c.get("channel", "") or "").lower() in _champ_set:
+                # VIP_DEC04: champion KOL calls stay warm-sampled (checked
+                # every 2nd bulk tick, ~20-40s) instead of falling to the
+                # ~13-min regular rotation once they age out of hot.
+                warm.append(kv)
             else:
                 regular.append(kv)
         hot.sort(key=lambda kv: _age_seconds(kv[1]))
@@ -2801,7 +2992,7 @@ async def monbot_tick(prio_mode):
 
         max_checks = max(20, int(os.environ.get(
             "MONITOR_PRIORITY_MAX_CHECKS_PER_TICK" if prio_mode else "MONITOR_MAX_CHECKS_PER_TICK",
-            "130" if prio_mode else "110") or (130 if prio_mode else 110)))
+            "130" if prio_mode else "160") or (130 if prio_mode else 160)))  # PERM_DEC04: bulk 110->160 checks/tick, bulk data is cached so Dex cost barely rises
         reg_reserve = min(len(regular), max(10, int(max_checks * REGULAR_MIN_SHARE))) if regular else 0
         urgent_cap = max(10, max_checks - reg_reserve)
         if len(urgent_all) > urgent_cap:
@@ -2866,7 +3057,7 @@ async def monbot_tick(prio_mode):
                          for _, v in items if v.get("ca") and not v.get("frozen")}
             urgent_chunks = [urgent_cas[i:i + 30] for i in range(0, len(urgent_cas), 30)]
             regular_chunks = [regular_cas[i:i + 30] for i in range(0, len(regular_cas), 30)]
-            max_batches = max(1, int(os.environ.get("MONITOR_BULK_MAX_BATCHES", "3") or 3))
+            max_batches = max(1, int(os.environ.get("MONITOR_BULK_MAX_BATCHES", "5") or 5))  # PERM_DEC04: 3->5 bulk batches/tick (5 Dex requests per 10s tick)
             selected = list(urgent_chunks)
             remaining_budget = max(1 if regular_chunks else 0, max_batches - len(urgent_chunks))
             if regular_chunks and remaining_budget:
@@ -3012,3 +3203,9 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+# HYPE_CHAIN_SUPPORT_NOV30 applied
+
+# MONAD_CHAIN_SUPPORT_NOV30 applied
+
+# ELYSIUM_CHAIN_SUPPORT_NOV30 applied
